@@ -22,11 +22,17 @@ use crate::constants::{
 /// // Pass &mut ws to extraction functions
 /// // Results will be in ws.buffer after extraction
 /// ```
+///
+/// The ring buffers are boxed, so the workspace itself is a few dozen bytes.
+/// Inline, they made it 8 KiB, and rayon keeps a `map_init` workspace in its
+/// `bridge_producer_consumer::helper` frame. Work-stealing nests those frames
+/// on a worker's stack, about 25 KiB each, and with many threads and
+/// concurrent callers the nesting overflowed rayon's 2 MiB worker stacks.
 pub struct MinimizerWorkspace {
     /// Monotonic deque for forward strand k-mer hashes (array-backed for cache locality)
-    pub(crate) q_fwd: RingBuffer<(usize, u64), RING_BUFFER_SIZE>,
+    pub(crate) q_fwd: Box<RingBuffer<(usize, u64), RING_BUFFER_SIZE>>,
     /// Monotonic deque for reverse complement k-mer hashes (array-backed for cache locality)
-    pub(crate) q_rc: RingBuffer<(usize, u64), RING_BUFFER_SIZE>,
+    pub(crate) q_rc: Box<RingBuffer<(usize, u64), RING_BUFFER_SIZE>>,
     /// Output buffer for extracted minimizers
     pub buffer: Vec<u64>,
     /// Estimated minimizers per sequence for pre-allocation.
@@ -37,12 +43,12 @@ pub struct MinimizerWorkspace {
 impl MinimizerWorkspace {
     /// Create a new workspace with default capacity.
     ///
-    /// The ring buffers are stack-allocated with fixed size for cache locality.
+    /// The ring buffers are fixed-size and contiguous for cache locality.
     /// Uses `ESTIMATED_MINIMIZERS_PER_SEQUENCE` (32) for output buffer pre-allocation.
     pub fn new() -> Self {
         Self {
-            q_fwd: RingBuffer::new(),
-            q_rc: RingBuffer::new(),
+            q_fwd: Box::new(RingBuffer::new()),
+            q_rc: Box::new(RingBuffer::new()),
             buffer: Vec::with_capacity(DEFAULT_DEQUE_CAPACITY),
             estimated_minimizers: ESTIMATED_MINIMIZERS_PER_SEQUENCE,
         }
@@ -57,8 +63,8 @@ impl MinimizerWorkspace {
     /// * `estimated_minimizers` - Expected minimizers per sequence (from `ReadMemoryProfile::minimizers_per_query`)
     pub fn with_estimate(estimated_minimizers: usize) -> Self {
         Self {
-            q_fwd: RingBuffer::new(),
-            q_rc: RingBuffer::new(),
+            q_fwd: Box::new(RingBuffer::new()),
+            q_rc: Box::new(RingBuffer::new()),
             buffer: Vec::with_capacity(DEFAULT_DEQUE_CAPACITY),
             estimated_minimizers: estimated_minimizers.max(ESTIMATED_MINIMIZERS_PER_SEQUENCE),
         }
