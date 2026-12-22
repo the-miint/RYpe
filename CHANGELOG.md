@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Rayon worker stack overflow in parallel minimizer extraction on many-core
+  hosts: the extraction workspace's ring buffers move to the heap, so rayon's
+  nested work-stealing frames stay small (#28)
+
 ## [1.0.0] - 2026-11-18
 
 ### Added

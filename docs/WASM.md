@@ -64,7 +64,7 @@ on wasm32 — `advise_prefetch()` returns 0.
 
 - **No CLI binary**: Only the library crate compiles. The binary (main.rs) depends on terminal/process features unavailable in WASM.
 - **No FASTX parsing**: The `fastx` feature (needletail) is incompatible with emscripten due to needletail's cdylib crate-type. Use Parquet input or pass sequences via the C API.
-- **Index creation**: Impractical due to wasm32's 4 GB memory limit. Build indices on x86_64 and load them in WASM.
+- **Index creation**: Runs, but is practical only for small references: it is single-threaded and bounded by wasm32's 4 GB memory. Build real indices on a 64-bit host and load them in WASM.
 - **Single-threaded**: Unless Emscripten pthreads are explicitly enabled.
 - **Memory constants**: `FALLBACK_MEMORY_BYTES` (8 GB) and `MAX_CHUNK_BYTES` (4 GB) are stored as `u64` and capped to `usize::MAX` at runtime on wasm32.
 
