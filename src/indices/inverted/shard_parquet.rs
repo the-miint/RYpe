@@ -37,9 +37,9 @@ impl InvertedIndex {
         use parquet::arrow::ArrowWriter;
         use std::sync::Arc;
 
-        // One file at `path` is this function's contract, so it cannot split its output.
         let opts = options.cloned().unwrap_or_default();
         opts.validate()?;
+        // One file at `path` is this function's contract, so it cannot split its output.
         let opts = opts.fit_single_file(self.bucket_ids.len());
 
         if self.minimizers.is_empty() {
@@ -609,8 +609,7 @@ mod tests {
 
         let tmp = TempDir::new()?;
         let path = tmp.path().join("shard.0.parquet");
-        // Small enough to pass the limit quickly; ArrowWriter::write recurses once per
-        // row group in a batch, so one-row groups would overflow the stack.
+        // The row group limit tests in parquet/streaming.rs explain this size.
         let row_group_size = 101;
         let rows = (row_group_size * i16::MAX as usize) as u64 + 1_000;
         let inverted =

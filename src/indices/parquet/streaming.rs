@@ -65,7 +65,8 @@ fn build_flush_sort_pool() -> rayon::ThreadPool {
 /// * `k` - K-mer size
 /// * `w` - Window size
 /// * `salt` - Hash salt
-/// * `max_shard_bytes` - Optional max shard size in bytes (target, not exact limit)
+/// * `max_shard_bytes` - Optional max shard size in bytes (target, not exact limit).
+///   Without it, a new shard starts only at the row group limit of a Parquet file.
 /// * `options` - Optional Parquet write options (compression, bloom filters, etc.)
 ///
 /// # Returns
@@ -966,6 +967,7 @@ impl ShardAccumulator {
     /// # Errors
     ///
     /// Returns an error if:
+    /// - The write options are invalid
     /// - The output directory was not configured (created with `new()` instead of `with_output_dir()`)
     /// - The shard ID would overflow (> 4 billion shards)
     /// - I/O errors during Parquet writing

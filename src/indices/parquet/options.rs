@@ -71,6 +71,13 @@ pub struct ParquetWriteOptions {
     /// For most workloads, the default (100K) balances read performance and
     /// compression. Increase for indices that will be scanned linearly;
     /// decrease for indices with highly selective range queries.
+    ///
+    /// # Limit per file
+    ///
+    /// A shard file holds at most 32,767 row groups. Index builds start a new shard at
+    /// `row_group_size * 32,767` rows (3.28 billion by default), so smaller row groups
+    /// can produce more shards. Output that cannot be split is written with larger row
+    /// groups and a warning.
     pub row_group_size: usize,
 
     /// Compression codec. Default: Snappy.
