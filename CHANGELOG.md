@@ -12,7 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   hosts: the extraction workspace's ring buffers move to the heap, so rayon's
   nested work-stealing frames stay small (#28)
 - Large index builds no longer fail at Parquet's limit of 32,767 row groups per
-  file: a new shard starts before the limit is reached (#12)
+  file: a new shard starts when one is full (#12)
 
 ## [1.0.0] - 2026-11-18
 

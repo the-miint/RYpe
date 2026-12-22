@@ -215,7 +215,7 @@ fn stream_to_parquet_shards(
             .map(|shards| (shards, false))
     } else {
         // Sequential: single k-way merge
-        // Shards are created by size threshold, so buckets may share minimizers across shards
+        // Shards are cut at a size or row threshold, so buckets may share minimizers across shards
         stream_to_shards_sequential(output_dir, buckets, max_shard_bytes, options)
             .map(|shards| (shards, true))
     }
@@ -956,13 +956,14 @@ impl ShardAccumulator {
             || self.entries.len() >= self.options.max_rows_per_file()
     }
 
-    /// Flush current entries to a new shard file.
+    /// Flush current entries to a new shard file, or to several if they exceed the row
+    /// groups one file can hold.
     ///
     /// Sorts entries by (minimizer, bucket_id), writes to Parquet, clears buffer,
     /// and increments the shard ID for the next flush.
     ///
     /// Returns `Ok(None)` if the accumulator is empty (no-op).
-    /// Returns `Ok(Some(shard_info))` on successful flush.
+    /// Returns `Ok(Some(shard_info))` on successful flush, describing the last shard written.
     ///
     /// # Errors
     ///
@@ -1042,34 +1043,35 @@ impl ShardAccumulator {
             return Ok(None);
         }
 
-        // Extract min/max for shard info (after dedup for correct count)
-        let min_minimizer = self.entries.first().unwrap().0;
-        let max_minimizer = self.entries.last().unwrap().0;
-        let num_entries = self.entries.len() as u64;
+        // One shard, unless a single add call carried the buffer past the row group limit
+        // that should_flush() checks.
+        let mut last_shard = None;
+        for shard_entries in self.entries.chunks(self.options.max_rows_per_file()) {
+            // Write to parquet file
+            let shard_path = self
+                .output_dir
+                .join(files::INVERTED_DIR)
+                .join(files::inverted_shard(self.current_shard_id));
 
-        // Write to parquet file
-        let shard_path = self
-            .output_dir
-            .join(files::INVERTED_DIR)
-            .join(files::inverted_shard(self.current_shard_id));
+            write_shard_from_pairs(&shard_path, shard_entries, &self.options)?;
 
-        write_shard_from_pairs(&shard_path, &self.entries, &self.options)?;
+            // Build shard info - only after successful write
+            let shard_info = InvertedShardInfo {
+                shard_id: self.current_shard_id,
+                min_minimizer: shard_entries[0].0,
+                max_minimizer: shard_entries[shard_entries.len() - 1].0,
+                num_entries: shard_entries.len() as u64,
+            };
 
-        // Build shard info - only after successful write
-        let shard_info = InvertedShardInfo {
-            shard_id: self.current_shard_id,
-            min_minimizer,
-            max_minimizer,
-            num_entries,
-        };
+            // Store shard info and increment ID only after successful write
+            self.shard_infos.push(shard_info);
+            last_shard = Some(shard_info);
+            self.current_shard_id = self.current_shard_id.checked_add(1).ok_or_else(|| {
+                RypeError::validation("Shard ID overflow after successful write".to_string())
+            })?;
+        }
 
-        // Store shard info and increment ID only after successful write
-        self.shard_infos.push(shard_info);
-        self.current_shard_id = self.current_shard_id.checked_add(1).ok_or_else(|| {
-            RypeError::validation("Shard ID overflow after successful write".to_string())
-        })?;
-
-        // Absorb this shard's novel minimizers into the sorted filter (kept ascending)
+        // Absorb this flush's novel minimizers into the sorted filter (kept ascending)
         // so future windows skip them. The just-written entries are DISJOINT from
         // `seen` (drop_seen_minimizers removed anything already present), so this is an
         // in-place tail-merge: grow `seen` by the admitted count and merge from the
@@ -1114,7 +1116,7 @@ impl ShardAccumulator {
         // Empty the buffer for the next cycle, keeping its (bounded) capacity
         self.reset_entries();
 
-        Ok(Some(shard_info))
+        Ok(last_shard)
     }
 
     /// Finish accumulation, flushing any remaining entries.
@@ -1174,8 +1176,7 @@ fn write_shard_from_pairs(
     entries: &[(u64, u32)],
     options: &ParquetWriteOptions,
 ) -> Result<()> {
-    // A single add call can carry the buffer past the limit that should_flush() checks.
-    let mut writer = ShardWriter::new(path, &options.fit_single_file(entries.len()))?;
+    let mut writer = ShardWriter::new(path, options)?;
 
     // Preallocate batch buffers outside the loop to avoid repeated allocations
     let mut minimizers: Vec<u64> = Vec::with_capacity(PARQUET_BATCH_SIZE);
@@ -3218,13 +3219,14 @@ mod tests {
     }
 
     #[test]
-    fn test_accumulator_flushes_single_add_larger_than_row_group_limit() {
+    fn test_accumulator_splits_single_add_larger_than_row_group_limit() {
         // Builders add a whole bucket in one call, so a buffer below the limit can end
-        // up past it before should_flush() is next consulted.
+        // up past it before should_flush() is next consulted. Splitting it keeps the row
+        // group size that classification sizes its buffers for.
         let tmp = TempDir::new().unwrap();
         let output_dir = tmp.path().join("test.ryxdi");
         std::fs::create_dir_all(output_dir.join("inverted")).unwrap();
-        let minimizers: Vec<u64> = (0..MAX_ROWS as u64 + 1_000).collect();
+        let minimizers: Vec<u64> = (0..2 * MAX_ROWS as u64 + 1_000).collect();
 
         let mut accumulator = ShardAccumulator::with_output_dir(
             &output_dir,
@@ -3234,6 +3236,8 @@ mod tests {
         accumulator.add_entries_from_minimizers(&minimizers, 1);
         let shards = accumulator.finish().unwrap();
 
+        let sizes: Vec<u64> = shards.iter().map(|s| s.num_entries).collect();
+        assert_eq!(sizes, [MAX_ROWS as u64, MAX_ROWS as u64, 1_000]);
         let expected: Vec<(u64, u32)> = minimizers.iter().map(|&m| (m, 1)).collect();
         assert_shards_hold(&output_dir, &shards, &expected);
     }
