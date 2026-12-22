@@ -970,6 +970,8 @@ impl ShardAccumulator {
     /// - The shard ID would overflow (> 4 billion shards)
     /// - I/O errors during Parquet writing
     pub fn flush_shard(&mut self) -> Result<Option<InvertedShardInfo>> {
+        self.options.validate()?;
+
         // Empty flush is a no-op, not an error
         if self.entries.is_empty() {
             return Ok(None);
@@ -3169,6 +3171,23 @@ mod tests {
 
         assert!(shard_is_full(0, usize::MAX, true, max_rows, &opts));
         assert!(!shard_is_full(0, usize::MAX, true, max_rows - 1, &opts));
+    }
+
+    #[test]
+    fn test_accumulator_rejects_zero_row_group_size() {
+        // Builders loop on `while should_flush() { flush_shard()? }`. A zero size makes
+        // should_flush() true even with nothing buffered, so flush_shard() has to return
+        // an error there or the loop never ends.
+        let tmp = TempDir::new().unwrap();
+        let options = ParquetWriteOptions {
+            row_group_size: 0,
+            ..Default::default()
+        };
+        let mut accumulator =
+            ShardAccumulator::with_output_dir(tmp.path(), MIN_SHARD_BYTES, Some(&options));
+
+        let err = accumulator.flush_shard().unwrap_err();
+        assert!(err.to_string().contains("row_group_size must be > 0"));
     }
 
     #[test]

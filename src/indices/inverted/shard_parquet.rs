@@ -38,10 +38,9 @@ impl InvertedIndex {
         use std::sync::Arc;
 
         // One file at `path` is this function's contract, so it cannot split its output.
-        let opts = options
-            .cloned()
-            .unwrap_or_default()
-            .fit_single_file(self.bucket_ids.len());
+        let opts = options.cloned().unwrap_or_default();
+        opts.validate()?;
+        let opts = opts.fit_single_file(self.bucket_ids.len());
 
         if self.minimizers.is_empty() {
             // Empty shard - don't create file
@@ -582,6 +581,23 @@ mod tests {
         }
 
         Ok(())
+    }
+
+    #[test]
+    fn test_save_shard_parquet_rejects_zero_row_group_size() {
+        // Fitting rows into one file raises the row group size, which must not turn an
+        // invalid size into a valid one.
+        let tmp = TempDir::new().unwrap();
+        let inverted = build_test_inverted_index(64, 50, 0xABCD, vec![(1, "A", vec![100, 200])]);
+        let options = crate::indices::parquet::ParquetWriteOptions {
+            row_group_size: 0,
+            ..Default::default()
+        };
+
+        let err = inverted
+            .save_shard_parquet(&tmp.path().join("shard.0.parquet"), 0, Some(&options))
+            .unwrap_err();
+        assert!(err.to_string().contains("row_group_size must be > 0"));
     }
 
     #[test]
