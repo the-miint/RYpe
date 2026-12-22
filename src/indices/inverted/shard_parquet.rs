@@ -37,7 +37,11 @@ impl InvertedIndex {
         use parquet::arrow::ArrowWriter;
         use std::sync::Arc;
 
-        let opts = options.cloned().unwrap_or_default();
+        // One file at `path` is this function's contract, so it cannot split its output.
+        let opts = options
+            .cloned()
+            .unwrap_or_default()
+            .fit_single_file(self.bucket_ids.len());
 
         if self.minimizers.is_empty() {
             // Empty shard - don't create file
@@ -577,6 +581,37 @@ mod tests {
             assert_eq!(hits.get(&i), Some(&1));
         }
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_save_shard_parquet_fits_row_group_limit() -> Result<()> {
+        // This API writes one file at the caller's path, so an index with more rows than
+        // `row_group_size` allows in one file must still be written there in full.
+        use crate::indices::parquet::{merge::read_shard_pairs, ParquetWriteOptions};
+        use parquet::file::reader::{FileReader, SerializedFileReader};
+
+        let tmp = TempDir::new()?;
+        let path = tmp.path().join("shard.0.parquet");
+        // Small enough to pass the limit quickly; ArrowWriter::write recurses once per
+        // row group in a batch, so one-row groups would overflow the stack.
+        let row_group_size = 101;
+        let rows = (row_group_size * i16::MAX as usize) as u64 + 1_000;
+        let inverted =
+            build_test_inverted_index(64, 50, 0xABCD, vec![(1, "A", (0..rows).collect())]);
+        let options = ParquetWriteOptions {
+            row_group_size,
+            ..Default::default()
+        };
+
+        inverted.save_shard_parquet(&path, 0, Some(&options))?;
+
+        let file = crate::indices::parquet::ParquetFile::open(&path)?;
+        let row_groups = SerializedFileReader::new(file)?.metadata().num_row_groups();
+        assert!(row_groups <= i16::MAX as usize);
+
+        let expected: Vec<(u64, u32)> = (0..rows).map(|m| (m, 1)).collect();
+        assert!(read_shard_pairs(&path)? == expected);
         Ok(())
     }
 }

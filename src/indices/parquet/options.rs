@@ -3,7 +3,7 @@
 //! This module contains configuration options for Parquet file I/O,
 //! including compression settings and bloom filter configuration.
 
-use crate::constants::DEFAULT_ROW_GROUP_SIZE;
+use crate::constants::{DEFAULT_ROW_GROUP_SIZE, MAX_ROW_GROUPS_PER_FILE};
 use crate::error::{Result, RypeError};
 
 /// Serialize u64 as hex string for TOML compatibility (i64 overflow).
@@ -119,6 +119,33 @@ impl ParquetWriteOptions {
         Ok(())
     }
 
+    /// Most rows one file can hold at this `row_group_size`. Writers that can split
+    /// their output start a new file at this count.
+    pub(crate) fn max_rows_per_file(&self) -> usize {
+        self.row_group_size.saturating_mul(MAX_ROW_GROUPS_PER_FILE)
+    }
+
+    /// Options for writing `rows` rows to a single file: `row_group_size` is raised to
+    /// the smallest value that fits them, or left alone if they already fit.
+    ///
+    /// For writers that cannot split their output. Splitting is preferred where
+    /// possible, since readers size buffers for `DEFAULT_ROW_GROUP_SIZE`.
+    pub(crate) fn fit_single_file(&self, rows: usize) -> Self {
+        let mut fitted = self.clone();
+        if rows > self.max_rows_per_file() {
+            fitted.row_group_size = (rows - 1) / MAX_ROW_GROUPS_PER_FILE + 1;
+            log::warn!(
+                "Raising row group size from {} to {}: {} rows in one file would exceed \
+                 Parquet's limit of {} row groups",
+                self.row_group_size,
+                fitted.row_group_size,
+                rows,
+                MAX_ROW_GROUPS_PER_FILE
+            );
+        }
+        fitted
+    }
+
     /// Convert options to parquet WriterProperties.
     ///
     /// This is the single source of truth for building WriterProperties,
@@ -224,6 +251,18 @@ mod tests {
         assert!((opts.bloom_filter_fpp - 0.05).abs() < 0.001);
         assert!(opts.write_page_statistics);
         assert!(matches!(opts.compression, ParquetCompression::Snappy));
+    }
+
+    #[test]
+    fn test_fit_single_file_raises_row_group_size_only_past_limit() {
+        let opts = ParquetWriteOptions::default();
+        let max_rows = opts.max_rows_per_file();
+        assert_eq!(max_rows, 3_276_700_000);
+
+        // Readers assume the configured size, so it must not change while rows fit.
+        assert_eq!(opts.fit_single_file(max_rows).row_group_size, 100_000);
+        // One row more needs a larger group; rounding down would need a 32768th group.
+        assert_eq!(opts.fit_single_file(max_rows + 1).row_group_size, 100_001);
     }
 
     #[test]

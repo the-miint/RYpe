@@ -31,6 +31,10 @@ pub(crate) const PARQUET_BATCH_SIZE: usize = 100_000;
 /// Default row group size for Parquet files.
 pub(crate) const DEFAULT_ROW_GROUP_SIZE: usize = 100_000;
 
+/// Maximum row groups in one Parquet file. Row group ordinals are `i16`, and parquet
+/// releases before 60 refuse to write or read a file that exceeds them.
+pub(crate) const MAX_ROW_GROUPS_PER_FILE: usize = i16::MAX as usize;
+
 // ============================================================================
 // Workspace Defaults
 // ============================================================================

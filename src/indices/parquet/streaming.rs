@@ -220,6 +220,23 @@ fn stream_to_parquet_shards(
     }
 }
 
+/// Whether a streaming writer must start a new shard before adding the next entry.
+///
+/// `shard_entries` counts every entry assigned to the shard, including those still in
+/// the pending batch. The row limit applies whether or not a batch is pending: at the
+/// default sizes it is reached exactly when a batch has just been written, and waiting
+/// for the next entry would put one row too many in the file.
+fn shard_is_full(
+    bytes_written: usize,
+    max_shard_bytes: usize,
+    batch_is_empty: bool,
+    shard_entries: u64,
+    options: &ParquetWriteOptions,
+) -> bool {
+    shard_entries >= options.max_rows_per_file() as u64
+        || (bytes_written >= max_shard_bytes && !batch_is_empty)
+}
+
 /// Sequential k-way merge to Parquet shards.
 fn stream_to_shards_sequential(
     output_dir: &Path,
@@ -258,8 +275,13 @@ fn stream_to_shards_sequential(
         // Check if we need a new shard (use actual file size)
         let need_new_shard = if let Some(ref writer) = current_writer {
             // Use actual bytes written for accurate shard size decisions
-            let current_bytes = writer.bytes_written();
-            current_bytes >= max_shard_bytes && !minimizer_batch.is_empty()
+            shard_is_full(
+                writer.bytes_written(),
+                max_shard_bytes,
+                minimizer_batch.is_empty(),
+                current_shard_entries,
+                options,
+            )
         } else {
             true // No writer yet, need to create one
         };
@@ -525,7 +547,13 @@ fn process_partition(
 
     while let Some((Reverse((minimizer, bucket_id)), bucket_idx, pos)) = heap.pop() {
         let need_new_shard = if let Some(ref writer) = current_writer {
-            writer.bytes_written() >= max_shard_bytes && !minimizer_batch.is_empty()
+            shard_is_full(
+                writer.bytes_written(),
+                max_shard_bytes,
+                minimizer_batch.is_empty(),
+                current_shard_entries,
+                options,
+            )
         } else {
             true
         };
@@ -920,9 +948,11 @@ impl ShardAccumulator {
         }
     }
 
-    /// Returns true if the accumulator should be flushed (size exceeds threshold).
+    /// Returns true if the accumulator should be flushed: its size reached the
+    /// threshold, or its entries fill all the row groups one shard file can hold.
     pub fn should_flush(&self) -> bool {
         self.current_size_bytes() >= self.max_shard_bytes
+            || self.entries.len() >= self.options.max_rows_per_file()
     }
 
     /// Flush current entries to a new shard file.
@@ -1140,7 +1170,8 @@ fn write_shard_from_pairs(
     entries: &[(u64, u32)],
     options: &ParquetWriteOptions,
 ) -> Result<()> {
-    let mut writer = ShardWriter::new(path, options)?;
+    // A single add call can carry the buffer past the limit that should_flush() checks.
+    let mut writer = ShardWriter::new(path, &options.fit_single_file(entries.len()))?;
 
     // Preallocate batch buffers outside the loop to avoid repeated allocations
     let mut minimizers: Vec<u64> = Vec::with_capacity(PARQUET_BATCH_SIZE);
@@ -3049,5 +3080,182 @@ mod tests {
         assert_eq!(unique_count, 3); // only 3 unique minimizers
         let total: u64 = new_shards.iter().map(|s| s.num_entries).sum();
         assert_eq!(total, 3);
+    }
+
+    // ========== Row group limit tests ==========
+    //
+    // A file can hold at most i16::MAX row groups. Small row groups reach that limit in
+    // 3.3 million rows instead of the 3.3 billion it takes at the default size. They
+    // cannot be much smaller: ArrowWriter::write recurses once per row group in a batch,
+    // and PARQUET_BATCH_SIZE one-row groups overflow a test thread's stack.
+
+    const ROW_GROUP_LIMIT: usize = i16::MAX as usize;
+    const SMALL_ROW_GROUP: usize = 101;
+    const MAX_ROWS: usize = ROW_GROUP_LIMIT * SMALL_ROW_GROUP;
+
+    /// Byte budget whose entry count is about twice `MAX_ROWS`, so it never ends a shard.
+    const AMPLE_SHARD_BYTES: usize = 2 * MAX_ROWS * ShardAccumulator::BYTES_PER_ENTRY;
+
+    fn small_row_groups() -> ParquetWriteOptions {
+        ParquetWriteOptions {
+            row_group_size: SMALL_ROW_GROUP,
+            ..Default::default()
+        }
+    }
+
+    /// Two buckets holding the same `n` minimizers, so every minimizer is a run of two
+    /// pairs. `MAX_ROWS` is odd, so a shard cut at the limit splits one of those runs.
+    fn two_buckets_sharing_minimizers(n: u64) -> (Vec<BucketData>, Vec<(u64, u32)>) {
+        let minimizers: Vec<u64> = (0..n).collect();
+        let buckets = [1u32, 2]
+            .iter()
+            .map(|&bucket_id| BucketData {
+                bucket_id,
+                bucket_name: format!("bucket{bucket_id}"),
+                sources: vec![format!("{bucket_id}.fa")],
+                minimizers: minimizers.clone(),
+            })
+            .collect();
+        let pairs = minimizers.iter().flat_map(|&m| [(m, 1), (m, 2)]).collect();
+        (buckets, pairs)
+    }
+
+    /// Assert that every shard file respects the row group limit, that each shard's
+    /// manifest entry describes its file, and that the shards together hold exactly
+    /// `expected` (sorted): a pair lost or repeated at a shard boundary would change
+    /// classification scores.
+    fn assert_shards_hold(index_dir: &Path, shards: &[InvertedShardInfo], expected: &[(u64, u32)]) {
+        use parquet::file::reader::{FileReader, SerializedFileReader};
+
+        let mut all_pairs = Vec::with_capacity(expected.len());
+        for shard in shards {
+            let path = index_dir
+                .join(files::INVERTED_DIR)
+                .join(files::inverted_shard(shard.shard_id));
+            let file = crate::indices::parquet::ParquetFile::open(&path).unwrap();
+            let row_groups = SerializedFileReader::new(file)
+                .unwrap()
+                .metadata()
+                .num_row_groups();
+            assert!(
+                row_groups <= ROW_GROUP_LIMIT,
+                "shard {} has {} row groups",
+                shard.shard_id,
+                row_groups
+            );
+
+            let pairs = read_shard_pairs(&path).unwrap();
+            assert_eq!(shard.num_entries, pairs.len() as u64);
+            assert_eq!(shard.min_minimizer, pairs.first().unwrap().0);
+            assert_eq!(shard.max_minimizer, pairs.last().unwrap().0);
+            all_pairs.extend(pairs);
+        }
+        all_pairs.sort_unstable();
+        assert!(
+            all_pairs == expected,
+            "shards hold {} pairs that differ from the {} expected",
+            all_pairs.len(),
+            expected.len()
+        );
+    }
+
+    #[test]
+    fn test_shard_is_full_at_row_group_limit_without_pending_batch() {
+        // At the default sizes the limit is a multiple of PARQUET_BATCH_SIZE, so the
+        // batch is always empty when a shard reaches it.
+        let opts = ParquetWriteOptions::default();
+        let max_rows = opts.max_rows_per_file() as u64;
+        assert_eq!(max_rows % PARQUET_BATCH_SIZE as u64, 0);
+
+        assert!(shard_is_full(0, usize::MAX, true, max_rows, &opts));
+        assert!(!shard_is_full(0, usize::MAX, true, max_rows - 1, &opts));
+    }
+
+    #[test]
+    fn test_accumulator_rotates_shard_at_row_group_limit() {
+        let tmp = TempDir::new().unwrap();
+        let output_dir = tmp.path().join("test.ryxdi");
+        std::fs::create_dir_all(output_dir.join("inverted")).unwrap();
+        let entries: Vec<(u64, u32)> = (0..MAX_ROWS as u64 + 1_000).map(|m| (m, 1)).collect();
+
+        let mut accumulator = ShardAccumulator::with_output_dir(
+            &output_dir,
+            AMPLE_SHARD_BYTES,
+            Some(&small_row_groups()),
+        );
+        for chunk in entries.chunks(SMALL_ROW_GROUP) {
+            accumulator.add_entries(chunk);
+            while accumulator.should_flush() {
+                accumulator.flush_shard().unwrap();
+            }
+        }
+        let shards = accumulator.finish().unwrap();
+
+        assert_eq!(shards.len(), 2);
+        assert_eq!(shards[0].num_entries, MAX_ROWS as u64);
+        assert_shards_hold(&output_dir, &shards, &entries);
+    }
+
+    #[test]
+    fn test_accumulator_flushes_single_add_larger_than_row_group_limit() {
+        // Builders add a whole bucket in one call, so a buffer below the limit can end
+        // up past it before should_flush() is next consulted.
+        let tmp = TempDir::new().unwrap();
+        let output_dir = tmp.path().join("test.ryxdi");
+        std::fs::create_dir_all(output_dir.join("inverted")).unwrap();
+        let minimizers: Vec<u64> = (0..MAX_ROWS as u64 + 1_000).collect();
+
+        let mut accumulator = ShardAccumulator::with_output_dir(
+            &output_dir,
+            AMPLE_SHARD_BYTES,
+            Some(&small_row_groups()),
+        );
+        accumulator.add_entries_from_minimizers(&minimizers, 1);
+        let shards = accumulator.finish().unwrap();
+
+        let expected: Vec<(u64, u32)> = minimizers.iter().map(|&m| (m, 1)).collect();
+        assert_shards_hold(&output_dir, &shards, &expected);
+    }
+
+    #[test]
+    fn test_sequential_build_rotates_exactly_at_row_group_limit() {
+        // Without max_shard_bytes nothing else ever ends a shard. The pair count is
+        // exactly two full files: rotating one row late overflows the first file, and
+        // rotating early produces a third.
+        let tmp = TempDir::new().unwrap();
+        let index_dir = tmp.path().join("test.ryxdi");
+        let (buckets, expected) = two_buckets_sharing_minimizers(MAX_ROWS as u64);
+
+        let manifest = create_parquet_inverted_index(
+            &index_dir,
+            buckets,
+            32,
+            10,
+            0,
+            None,
+            Some(&small_row_groups()),
+            None,
+        )
+        .unwrap();
+
+        let shards = manifest.inverted.unwrap().shards;
+        assert_eq!(shards.len(), 2);
+        assert_shards_hold(&index_dir, &shards, &expected);
+    }
+
+    #[test]
+    fn test_parallel_partition_rotates_at_row_group_limit() {
+        // Called directly: the public entry point only goes parallel with a shard size
+        // set and above a million entries per thread.
+        let tmp = TempDir::new().unwrap();
+        let index_dir = tmp.path().join("test.ryxdi");
+        std::fs::create_dir_all(index_dir.join("inverted")).unwrap();
+        let (buckets, expected) = two_buckets_sharing_minimizers(MAX_ROWS as u64 + 200_000);
+
+        let shards =
+            stream_to_shards_parallel(&index_dir, buckets, usize::MAX, 2, &small_row_groups())
+                .unwrap();
+
+        assert_shards_hold(&index_dir, &shards, &expected);
     }
 }
