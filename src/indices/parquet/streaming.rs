@@ -972,6 +972,9 @@ impl ShardAccumulator {
     /// - The output directory was not configured (created with `new()` instead of `with_output_dir()`)
     /// - The shard ID would overflow (> 4 billion shards)
     /// - I/O errors during Parquet writing
+    ///
+    /// Do not reuse the accumulator after an error: shards written before a failed one
+    /// stay recorded, and their entries stay buffered.
     pub fn flush_shard(&mut self) -> Result<Option<InvertedShardInfo>> {
         self.options.validate()?;
 
@@ -1043,8 +1046,8 @@ impl ShardAccumulator {
             return Ok(None);
         }
 
-        // One shard, unless a single add call carried the buffer past the row group limit
-        // that should_flush() checks.
+        // One shard, unless the buffer grew past the row group limit between
+        // should_flush() checks.
         let mut last_shard = None;
         for shard_entries in self.entries.chunks(self.options.max_rows_per_file()) {
             // Write to parquet file
@@ -3098,8 +3101,8 @@ mod tests {
     const SMALL_ROW_GROUP: usize = 101;
     const MAX_ROWS: usize = ROW_GROUP_LIMIT * SMALL_ROW_GROUP;
 
-    /// Byte budget whose entry count is about twice `MAX_ROWS`, so it never ends a shard.
-    const AMPLE_SHARD_BYTES: usize = 2 * MAX_ROWS * ShardAccumulator::BYTES_PER_ENTRY;
+    /// Byte budget for three full files of entries, so it never ends a shard.
+    const AMPLE_SHARD_BYTES: usize = 3 * MAX_ROWS * ShardAccumulator::BYTES_PER_ENTRY;
 
     fn small_row_groups() -> ParquetWriteOptions {
         ParquetWriteOptions {
@@ -3240,6 +3243,30 @@ mod tests {
         assert_eq!(sizes, [MAX_ROWS as u64, MAX_ROWS as u64, 1_000]);
         let expected: Vec<(u64, u32)> = minimizers.iter().map(|&m| (m, 1)).collect();
         assert_shards_hold(&output_dir, &shards, &expected);
+    }
+
+    #[test]
+    fn test_seen_filter_covers_every_shard_of_a_split_flush() {
+        // The filter has to remember all shards of the flush, not only the last one, or
+        // minimizers that are already on disk are written again.
+        let tmp = TempDir::new().unwrap();
+        let output_dir = tmp.path().join("test.ryxdi");
+        std::fs::create_dir_all(output_dir.join("inverted")).unwrap();
+        let minimizers: Vec<u64> = (0..MAX_ROWS as u64 + 1_000).collect();
+
+        let mut accumulator = ShardAccumulator::with_output_dir(
+            &output_dir,
+            AMPLE_SHARD_BYTES,
+            Some(&small_row_groups()),
+        );
+        accumulator.enable_seen_filter(AMPLE_SHARD_BYTES);
+        accumulator.add_entries_from_minimizers(&minimizers, 1);
+        accumulator.flush_shard().unwrap();
+        assert_eq!(accumulator.seen_len(), minimizers.len());
+
+        accumulator.add_entries_from_minimizers(&minimizers, 1);
+        assert!(accumulator.flush_shard().unwrap().is_none());
+        assert_eq!(accumulator.finish().unwrap().len(), 2);
     }
 
     #[test]
