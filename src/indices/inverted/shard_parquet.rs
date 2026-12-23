@@ -605,7 +605,6 @@ mod tests {
         // This API writes one file at the caller's path, so an index with more rows than
         // `row_group_size` allows in one file must still be written there in full.
         use crate::indices::parquet::{merge::read_shard_pairs, ParquetWriteOptions};
-        use parquet::file::reader::{FileReader, SerializedFileReader};
 
         let tmp = TempDir::new()?;
         let path = tmp.path().join("shard.0.parquet");
@@ -621,8 +620,7 @@ mod tests {
 
         inverted.save_shard_parquet(&path, 0, Some(&options))?;
 
-        let file = crate::indices::parquet::ParquetFile::open(&path)?;
-        let row_groups = SerializedFileReader::new(file)?.metadata().num_row_groups();
+        let row_groups = InvertedIndex::get_parquet_row_group_stats(&path)?.len();
         assert!(row_groups <= i16::MAX as usize);
 
         let expected: Vec<(u64, u32)> = (0..rows).map(|m| (m, 1)).collect();

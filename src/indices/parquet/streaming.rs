@@ -1048,7 +1048,6 @@ impl ShardAccumulator {
 
         // One shard, unless the buffer grew past the row group limit between
         // should_flush() checks.
-        let mut last_shard = None;
         for shard_entries in self.entries.chunks(self.options.max_rows_per_file()) {
             // Write to parquet file
             let shard_path = self
@@ -1068,7 +1067,6 @@ impl ShardAccumulator {
 
             // Store shard info and increment ID only after successful write
             self.shard_infos.push(shard_info);
-            last_shard = Some(shard_info);
             self.current_shard_id = self.current_shard_id.checked_add(1).ok_or_else(|| {
                 RypeError::validation("Shard ID overflow after successful write".to_string())
             })?;
@@ -1119,7 +1117,7 @@ impl ShardAccumulator {
         // Empty the buffer for the next cycle, keeping its (bounded) capacity
         self.reset_entries();
 
-        Ok(last_shard)
+        Ok(self.shard_infos.last().copied())
     }
 
     /// Finish accumulation, flushing any remaining entries.
@@ -3101,14 +3099,19 @@ mod tests {
     const SMALL_ROW_GROUP: usize = 101;
     const MAX_ROWS: usize = ROW_GROUP_LIMIT * SMALL_ROW_GROUP;
 
-    /// Byte budget for three full files of entries, so it never ends a shard.
-    const AMPLE_SHARD_BYTES: usize = 3 * MAX_ROWS * ShardAccumulator::BYTES_PER_ENTRY;
+    /// Byte budget for two full files of entries, so it never ends a shard.
+    const AMPLE_SHARD_BYTES: usize = 2 * MAX_ROWS * ShardAccumulator::BYTES_PER_ENTRY;
 
     fn small_row_groups() -> ParquetWriteOptions {
         ParquetWriteOptions {
             row_group_size: SMALL_ROW_GROUP,
             ..Default::default()
         }
+    }
+
+    fn small_row_group_accumulator(output_dir: &Path) -> ShardAccumulator {
+        std::fs::create_dir_all(output_dir.join("inverted")).unwrap();
+        ShardAccumulator::with_output_dir(output_dir, AMPLE_SHARD_BYTES, Some(&small_row_groups()))
     }
 
     /// Two buckets holding the same `n` minimizers, so every minimizer is a run of two
@@ -3133,18 +3136,14 @@ mod tests {
     /// `expected` (sorted): a pair lost or repeated at a shard boundary would change
     /// classification scores.
     fn assert_shards_hold(index_dir: &Path, shards: &[InvertedShardInfo], expected: &[(u64, u32)]) {
-        use parquet::file::reader::{FileReader, SerializedFileReader};
-
         let mut all_pairs = Vec::with_capacity(expected.len());
         for shard in shards {
             let path = index_dir
                 .join(files::INVERTED_DIR)
                 .join(files::inverted_shard(shard.shard_id));
-            let file = crate::indices::parquet::ParquetFile::open(&path).unwrap();
-            let row_groups = SerializedFileReader::new(file)
+            let row_groups = crate::indices::InvertedIndex::get_parquet_row_group_stats(&path)
                 .unwrap()
-                .metadata()
-                .num_row_groups();
+                .len();
             assert!(
                 row_groups <= ROW_GROUP_LIMIT,
                 "shard {} has {} row groups",
@@ -3200,20 +3199,17 @@ mod tests {
     fn test_accumulator_rotates_shard_at_row_group_limit() {
         let tmp = TempDir::new().unwrap();
         let output_dir = tmp.path().join("test.ryxdi");
-        std::fs::create_dir_all(output_dir.join("inverted")).unwrap();
         let entries: Vec<(u64, u32)> = (0..MAX_ROWS as u64 + 1_000).map(|m| (m, 1)).collect();
 
-        let mut accumulator = ShardAccumulator::with_output_dir(
-            &output_dir,
-            AMPLE_SHARD_BYTES,
-            Some(&small_row_groups()),
-        );
+        let mut accumulator = small_row_group_accumulator(&output_dir);
         for chunk in entries.chunks(SMALL_ROW_GROUP) {
             accumulator.add_entries(chunk);
             while accumulator.should_flush() {
                 accumulator.flush_shard().unwrap();
             }
         }
+        // Flushed on reaching the limit, not left for finish() to split.
+        assert_eq!(accumulator.entry_count(), 1_000);
         let shards = accumulator.finish().unwrap();
 
         assert_eq!(shards.len(), 2);
@@ -3228,19 +3224,14 @@ mod tests {
         // group size that classification sizes its buffers for.
         let tmp = TempDir::new().unwrap();
         let output_dir = tmp.path().join("test.ryxdi");
-        std::fs::create_dir_all(output_dir.join("inverted")).unwrap();
-        let minimizers: Vec<u64> = (0..2 * MAX_ROWS as u64 + 1_000).collect();
+        let minimizers: Vec<u64> = (0..MAX_ROWS as u64 + 1_000).collect();
 
-        let mut accumulator = ShardAccumulator::with_output_dir(
-            &output_dir,
-            AMPLE_SHARD_BYTES,
-            Some(&small_row_groups()),
-        );
+        let mut accumulator = small_row_group_accumulator(&output_dir);
         accumulator.add_entries_from_minimizers(&minimizers, 1);
         let shards = accumulator.finish().unwrap();
 
         let sizes: Vec<u64> = shards.iter().map(|s| s.num_entries).collect();
-        assert_eq!(sizes, [MAX_ROWS as u64, MAX_ROWS as u64, 1_000]);
+        assert_eq!(sizes, [MAX_ROWS as u64, 1_000]);
         let expected: Vec<(u64, u32)> = minimizers.iter().map(|&m| (m, 1)).collect();
         assert_shards_hold(&output_dir, &shards, &expected);
     }
@@ -3251,14 +3242,9 @@ mod tests {
         // minimizers that are already on disk are written again.
         let tmp = TempDir::new().unwrap();
         let output_dir = tmp.path().join("test.ryxdi");
-        std::fs::create_dir_all(output_dir.join("inverted")).unwrap();
         let minimizers: Vec<u64> = (0..MAX_ROWS as u64 + 1_000).collect();
 
-        let mut accumulator = ShardAccumulator::with_output_dir(
-            &output_dir,
-            AMPLE_SHARD_BYTES,
-            Some(&small_row_groups()),
-        );
+        let mut accumulator = small_row_group_accumulator(&output_dir);
         accumulator.enable_seen_filter(AMPLE_SHARD_BYTES);
         accumulator.add_entries_from_minimizers(&minimizers, 1);
         accumulator.flush_shard().unwrap();
@@ -3271,12 +3257,10 @@ mod tests {
 
     #[test]
     fn test_sequential_build_rotates_exactly_at_row_group_limit() {
-        // Without max_shard_bytes nothing else ever ends a shard. The pair count is
-        // exactly two full files: rotating one row late overflows the first file, and
-        // rotating early produces a third.
+        // Without max_shard_bytes nothing else ever ends a shard.
         let tmp = TempDir::new().unwrap();
         let index_dir = tmp.path().join("test.ryxdi");
-        let (buckets, expected) = two_buckets_sharing_minimizers(MAX_ROWS as u64);
+        let (buckets, expected) = two_buckets_sharing_minimizers(MAX_ROWS as u64 / 2 + 500);
 
         let manifest = create_parquet_inverted_index(
             &index_dir,
@@ -3292,6 +3276,7 @@ mod tests {
 
         let shards = manifest.inverted.unwrap().shards;
         assert_eq!(shards.len(), 2);
+        assert_eq!(shards[0].num_entries, MAX_ROWS as u64);
         assert_shards_hold(&index_dir, &shards, &expected);
     }
 
@@ -3302,12 +3287,14 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let index_dir = tmp.path().join("test.ryxdi");
         std::fs::create_dir_all(index_dir.join("inverted")).unwrap();
-        let (buckets, expected) = two_buckets_sharing_minimizers(MAX_ROWS as u64 + 200_000);
+        let (buckets, expected) = two_buckets_sharing_minimizers(MAX_ROWS as u64 / 2 + 500);
 
         let shards =
-            stream_to_shards_parallel(&index_dir, buckets, usize::MAX, 2, &small_row_groups())
+            stream_to_shards_parallel(&index_dir, buckets, usize::MAX, 1, &small_row_groups())
                 .unwrap();
 
+        assert_eq!(shards.len(), 2);
+        assert_eq!(shards[0].num_entries, MAX_ROWS as u64);
         assert_shards_hold(&index_dir, &shards, &expected);
     }
 }

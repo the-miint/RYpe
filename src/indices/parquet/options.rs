@@ -137,20 +137,20 @@ impl ParquetWriteOptions {
     ///
     /// For writers that cannot split their output. Splitting is preferred where
     /// possible, since readers size buffers for `DEFAULT_ROW_GROUP_SIZE`.
-    pub(crate) fn fit_single_file(&self, rows: usize) -> Self {
-        let mut fitted = self.clone();
+    pub(crate) fn fit_single_file(mut self, rows: usize) -> Self {
         if rows > self.max_rows_per_file() {
-            fitted.row_group_size = (rows - 1) / MAX_ROW_GROUPS_PER_FILE + 1;
+            let raised = (rows - 1) / MAX_ROW_GROUPS_PER_FILE + 1;
             log::warn!(
                 "Raising row group size from {} to {}: {} rows in one file would exceed \
                  Parquet's limit of {} row groups",
                 self.row_group_size,
-                fitted.row_group_size,
+                raised,
                 rows,
                 MAX_ROW_GROUPS_PER_FILE
             );
+            self.row_group_size = raised;
         }
-        fitted
+        self
     }
 
     /// Convert options to parquet WriterProperties.
@@ -267,7 +267,10 @@ mod tests {
         assert_eq!(max_rows, 3_276_700_000);
 
         // Readers assume the configured size, so it must not change while rows fit.
-        assert_eq!(opts.fit_single_file(max_rows).row_group_size, 100_000);
+        assert_eq!(
+            opts.clone().fit_single_file(max_rows).row_group_size,
+            100_000
+        );
         // One row more needs a larger group; rounding down would need a 32768th group.
         assert_eq!(opts.fit_single_file(max_rows + 1).row_group_size, 100_001);
     }
