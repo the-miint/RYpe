@@ -1550,10 +1550,11 @@ pub fn consolidate_shards_streaming(
         bucket_id,
     );
 
+    // Equal when a cut falls between two buckets' pairs for one minimizer.
     debug_assert!(
         offset_shard_infos
             .windows(2)
-            .all(|w| w[0].max_minimizer < w[1].min_minimizer),
+            .all(|w| w[0].max_minimizer <= w[1].min_minimizer),
         "streaming consolidation produced overlapping shards"
     );
     debug_assert!(
@@ -3297,6 +3298,30 @@ mod tests {
         assert_eq!(shards.len(), 2);
         assert_eq!(shards[0].num_entries, MAX_ROWS as u64);
         assert_shards_hold(&index_dir, &shards, &expected);
+    }
+
+    #[test]
+    fn test_consolidation_allows_minimizer_shared_across_a_cut() {
+        // Two buckets can share a minimizer, and a shard can be cut between its pairs.
+        let tmp = TempDir::new().unwrap();
+        let output_dir = tmp.path().join("test.ryxdi");
+        let (_, expected) = two_buckets_sharing_minimizers(MAX_ROWS as u64 / 2 + 500);
+        let mut accumulator = small_row_group_accumulator(&output_dir);
+        accumulator.add_entries(&expected);
+        let intermediate = accumulator.finish().unwrap();
+
+        let (shards, unique) = consolidate_shards_streaming(
+            &output_dir,
+            &intermediate,
+            1,
+            AMPLE_SHARD_BYTES,
+            &small_row_groups(),
+        )
+        .unwrap();
+
+        assert_eq!(unique, expected.len() as u64);
+        assert_eq!(shards[0].max_minimizer, shards[1].min_minimizer);
+        assert_shards_hold(&output_dir, &shards, &expected);
     }
 
     #[test]
