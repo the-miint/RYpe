@@ -153,7 +153,7 @@ impl InvertedIndex {
     ) -> Result<Self> {
         use arrow::array::{Array, UInt32Array, UInt64Array};
         use bytes::Bytes;
-        use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+        use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ParquetRecordBatchReaderBuilder};
         use rayon::prelude::*;
         use std::fs::File;
         use std::io::Read;
@@ -175,9 +175,9 @@ impl InvertedIndex {
         file.read_to_end(&mut buffer)?;
         let bytes = Bytes::from(buffer);
 
-        let builder = ParquetRecordBatchReaderBuilder::try_new(bytes.clone())?;
-        let metadata = builder.metadata().clone();
-        let num_row_groups = metadata.num_row_groups();
+        // Parsed once and shared by every row group reader below.
+        let arrow_metadata = ArrowReaderMetadata::load(&bytes, Default::default())?;
+        let num_row_groups = arrow_metadata.metadata().num_row_groups();
 
         if num_row_groups == 0 {
             return Ok(InvertedIndex {
@@ -195,7 +195,10 @@ impl InvertedIndex {
         let row_group_results: Vec<Result<Vec<(u64, u32)>>> = (0..num_row_groups)
             .into_par_iter()
             .map(|rg_idx| {
-                let builder = ParquetRecordBatchReaderBuilder::try_new(bytes.clone())?;
+                let builder = ParquetRecordBatchReaderBuilder::new_with_metadata(
+                    bytes.clone(),
+                    arrow_metadata.clone(),
+                );
                 let reader = builder.with_row_groups(vec![rg_idx]).build()?;
 
                 let mut pairs = Vec::new();
