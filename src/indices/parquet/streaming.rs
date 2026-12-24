@@ -380,6 +380,8 @@ fn stream_to_shards_parallel(
         .map(|(partition_idx, window)| {
             let range_start = window[0];
             let range_end = window[1];
+            // Ranges exclude their end, except the last: u64::MAX is a valid minimizer.
+            let is_last_range = partition_idx + 2 == range_boundaries.len();
 
             // Filter bucket data to this range using binary search (O(log n) per bucket)
             let filtered_buckets: Vec<(u32, &[u64])> = buckets
@@ -387,7 +389,11 @@ fn stream_to_shards_parallel(
                 .filter_map(|b| {
                     // Binary search for range bounds (buckets are sorted)
                     let start = b.minimizers.partition_point(|&m| m < range_start);
-                    let end = b.minimizers.partition_point(|&m| m < range_end);
+                    let end = if is_last_range {
+                        b.minimizers.len()
+                    } else {
+                        b.minimizers.partition_point(|&m| m < range_end)
+                    };
                     if start < end {
                         Some((b.bucket_id, &b.minimizers[start..end]))
                     } else {
@@ -3290,6 +3296,29 @@ mod tests {
         let shards = manifest.inverted.unwrap().shards;
         assert_eq!(shards.len(), 2);
         assert_eq!(shards[0].num_entries, MAX_ROWS as u64);
+        assert_shards_hold(&index_dir, &shards, &expected);
+    }
+
+    #[test]
+    fn test_parallel_build_keeps_largest_minimizer() {
+        // The last partition has no upper neighbour, so nothing else would pick up a
+        // minimizer equal to its end.
+        let tmp = TempDir::new().unwrap();
+        let index_dir = tmp.path().join("test.ryxdi");
+        std::fs::create_dir_all(index_dir.join("inverted")).unwrap();
+        let minimizers = vec![0, 1, u64::MAX / 2, u64::MAX - 1, u64::MAX];
+        let expected: Vec<(u64, u32)> = minimizers.iter().map(|&m| (m, 1)).collect();
+        let buckets = vec![BucketData {
+            bucket_id: 1,
+            bucket_name: "bucket1".to_string(),
+            sources: vec!["1.fa".to_string()],
+            minimizers,
+        }];
+
+        let options = ParquetWriteOptions::default();
+        let shards =
+            stream_to_shards_parallel(&index_dir, buckets, usize::MAX, 2, &options).unwrap();
+
         assert_shards_hold(&index_dir, &shards, &expected);
     }
 
