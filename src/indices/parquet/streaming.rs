@@ -179,8 +179,11 @@ pub fn compute_source_hash(counts: &HashMap<u32, usize>) -> u64 {
 /// Stream (minimizer, bucket_id) pairs to Parquet shards using k-way merge.
 ///
 /// Returns a tuple of (shard_infos, has_overlapping_shards):
-/// - Sequential mode: shards may have overlapping minimizer ranges (buckets share minimizers)
-/// - Parallel mode: shards have non-overlapping minimizer ranges (range-partitioned)
+/// - Sequential mode: reported as overlapping
+/// - Parallel mode: range-partitioned, reported as non-overlapping
+///
+/// In both modes a cut can fall between two buckets' pairs for one minimizer, so
+/// neighbouring shards can share that minimizer, but no pair is in two shards.
 fn stream_to_parquet_shards(
     output_dir: &Path,
     buckets: Vec<BucketData>,
@@ -210,7 +213,7 @@ fn stream_to_parquet_shards(
 
     if use_parallel && max_shard_bytes < usize::MAX {
         // Parallel: partition minimizer space and process ranges in parallel
-        // Shards are range-partitioned, so they do NOT overlap
+        // Range-partitioned: no (minimizer, bucket_id) pair is in two shards
         stream_to_shards_parallel(output_dir, buckets, max_shard_bytes, num_cpus, options)
             .map(|shards| (shards, false))
     } else {

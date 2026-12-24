@@ -13,6 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   nested work-stealing frames stay small (#28)
 - Large index builds no longer fail at Parquet's limit of 32,767 row groups per
   file: a new shard starts when one is full (#12)
+- Very small `--row-group-size` values no longer overflow the stack
+- Parallel index builds no longer drop a minimizer equal to `u64::MAX`
 
 ## [1.0.0] - 2026-11-18
 
