@@ -70,7 +70,8 @@ pub struct InvertedManifest {
     /// Total entries across all shards.
     pub total_entries: u64,
 
-    /// Whether shards have overlapping minimizer ranges.
+    /// Whether shard minimizer ranges can overlap and a (minimizer, bucket_id) pair may be
+    /// in more than one shard. When false, each pair is in exactly one shard.
     pub has_overlapping_shards: bool,
 
     /// Per-shard metadata.

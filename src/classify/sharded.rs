@@ -232,8 +232,8 @@ fn classify_shard_loop<A: HitAccumulator>(
     // correctness in load_shard_*_for_query() and for gallop_join_csr().
     let query_minimizers = query_idx.unique_minimizers();
 
-    // When shards have overlapping minimizer ranges (single-bucket from-config indices),
-    // the same (minimizer, bucket_id) pair can appear in multiple shards. Track seen
+    // When shards have overlapping minimizer ranges, the same (minimizer, bucket_id)
+    // pair can appear in multiple shards (such as unconsolidated single-bucket indices). Track seen
     // pairs across shards to avoid double-counting hits in the accumulator.
     let needs_dedup = manifest.has_overlapping_shards && manifest.shards.len() > 1;
 
@@ -286,9 +286,10 @@ fn classify_shard_loop<A: HitAccumulator>(
                 }
             }
             LoadedShard::Csr(ref idx) => {
-                // CSR path: has_overlapping_shards indices are always single-bucket
-                // (from-config streaming build), so they always use COO (num_buckets
-                // <= COO_MERGE_JOIN_MAX_BUCKETS). No dedup needed here.
+                // No dedup on the CSR path, used above COO_MERGE_JOIN_MAX_BUCKETS buckets.
+                // Multi-bucket shards can overlap in minimizer range, but index builds
+                // write each (minimizer, bucket_id) pair to only one of them. Merging an
+                // unconsolidated index that already repeats a pair can carry it over.
                 merge_join_csr(query_idx, idx, &mut accumulator, &query_minimizers);
             }
         }

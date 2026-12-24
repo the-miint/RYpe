@@ -229,7 +229,7 @@ fn build_index_from_arrow_inner(
     }
 
     // Finalize by consolidating the size-thresholded intermediate shards into final,
-    // globally-deduplicated, non-overlapping shards — matching the CLI single-bucket
+    // globally-deduplicated, pair-disjoint shards — matching the CLI single-bucket
     // streaming build (`commands::index::consolidate_streaming_shards`). The streaming
     // accumulator dedups only within each flush buffer, so a minimizer carried by
     // features that fall in different flush windows is re-stored once per shard. Without
@@ -260,7 +260,7 @@ fn build_index_from_arrow_inner(
     }
     let (shard_infos, total_entries) = if intermediate.len() <= 1 {
         // A lone shard is already sorted + deduped by ShardAccumulator::flush_shard, so
-        // it already satisfies the non-overlapping / deduplicated contract.
+        // it already satisfies the pair-disjoint / deduplicated contract.
         let total = intermediate.iter().map(|s| s.num_entries).sum();
         (intermediate, total)
     } else {

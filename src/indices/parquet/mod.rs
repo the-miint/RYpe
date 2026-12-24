@@ -51,6 +51,7 @@ pub use manifest::{
     create_index_directory, is_parquet_index, BucketData, BucketMetadata, InvertedManifest,
     InvertedShardInfo, ParquetManifest, ParquetShardFormat,
 };
+pub(crate) use options::write_batch_bounded;
 pub use options::{hex_u64, ParquetCompression, ParquetReadOptions, ParquetWriteOptions};
 pub use streaming::{
     compute_source_hash, create_parquet_inverted_index, ShardAccumulator, MIN_SHARD_BYTES,

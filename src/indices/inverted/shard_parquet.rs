@@ -31,6 +31,7 @@ impl InvertedIndex {
         shard_id: u32,
         options: Option<&super::super::parquet::ParquetWriteOptions>,
     ) -> Result<ShardInfo> {
+        use crate::indices::parquet::write_batch_bounded;
         use arrow::array::{ArrayRef, UInt32Builder, UInt64Builder};
         use arrow::datatypes::{DataType, Field, Schema};
         use arrow::record_batch::RecordBatch;
@@ -38,6 +39,9 @@ impl InvertedIndex {
         use std::sync::Arc;
 
         let opts = options.cloned().unwrap_or_default();
+        opts.validate()?;
+        // One file at `path` is this function's contract, so it cannot split its output.
+        let opts = opts.fit_single_file(self.bucket_ids.len());
 
         if self.minimizers.is_empty() {
             // Empty shard - don't create file
@@ -93,7 +97,7 @@ impl InvertedIndex {
                         schema.clone(),
                         vec![minimizer_array, bucket_id_array],
                     )?;
-                    writer.write(&batch)?;
+                    write_batch_bounded(&mut writer, &batch, opts.row_group_size)?;
 
                     // Reset builders for next batch
                     minimizer_builder = UInt64Builder::with_capacity(PARQUET_BATCH_SIZE);
@@ -110,7 +114,7 @@ impl InvertedIndex {
 
             let batch =
                 RecordBatch::try_new(schema.clone(), vec![minimizer_array, bucket_id_array])?;
-            writer.write(&batch)?;
+            write_batch_bounded(&mut writer, &batch, opts.row_group_size)?;
         }
 
         writer.close()?;
@@ -149,7 +153,7 @@ impl InvertedIndex {
     ) -> Result<Self> {
         use arrow::array::{Array, UInt32Array, UInt64Array};
         use bytes::Bytes;
-        use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+        use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ParquetRecordBatchReaderBuilder};
         use rayon::prelude::*;
         use std::fs::File;
         use std::io::Read;
@@ -171,9 +175,9 @@ impl InvertedIndex {
         file.read_to_end(&mut buffer)?;
         let bytes = Bytes::from(buffer);
 
-        let builder = ParquetRecordBatchReaderBuilder::try_new(bytes.clone())?;
-        let metadata = builder.metadata().clone();
-        let num_row_groups = metadata.num_row_groups();
+        // Parsed once and shared by every row group reader below.
+        let arrow_metadata = ArrowReaderMetadata::load(&bytes, Default::default())?;
+        let num_row_groups = arrow_metadata.metadata().num_row_groups();
 
         if num_row_groups == 0 {
             return Ok(InvertedIndex {
@@ -191,7 +195,10 @@ impl InvertedIndex {
         let row_group_results: Vec<Result<Vec<(u64, u32)>>> = (0..num_row_groups)
             .into_par_iter()
             .map(|rg_idx| {
-                let builder = ParquetRecordBatchReaderBuilder::try_new(bytes.clone())?;
+                let builder = ParquetRecordBatchReaderBuilder::new_with_metadata(
+                    bytes.clone(),
+                    arrow_metadata.clone(),
+                );
                 let reader = builder.with_row_groups(vec![rg_idx]).build()?;
 
                 let mut pairs = Vec::new();
@@ -577,6 +584,49 @@ mod tests {
             assert_eq!(hits.get(&i), Some(&1));
         }
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_save_shard_parquet_rejects_zero_row_group_size() {
+        // Fitting rows into one file raises the row group size, which must not turn an
+        // invalid size into a valid one.
+        let tmp = TempDir::new().unwrap();
+        let inverted = build_test_inverted_index(64, 50, 0xABCD, vec![(1, "A", vec![100, 200])]);
+        let options = crate::indices::parquet::ParquetWriteOptions {
+            row_group_size: 0,
+            ..Default::default()
+        };
+
+        let err = inverted
+            .save_shard_parquet(&tmp.path().join("shard.0.parquet"), 0, Some(&options))
+            .unwrap_err();
+        assert!(err.to_string().contains("row_group_size must be > 0"));
+    }
+
+    #[test]
+    fn test_save_shard_parquet_fits_row_group_limit() -> Result<()> {
+        // This API writes one file at the caller's path, so an index with more rows than
+        // `row_group_size` allows in one file must still be written there in full.
+        use crate::indices::parquet::{merge::read_shard_pairs, ParquetWriteOptions};
+
+        let tmp = TempDir::new()?;
+        let path = tmp.path().join("shard.0.parquet");
+        let rows = i16::MAX as u64 + 1_000;
+        let inverted =
+            build_test_inverted_index(64, 50, 0xABCD, vec![(1, "A", (0..rows).collect())]);
+        let options = ParquetWriteOptions {
+            row_group_size: 1,
+            ..Default::default()
+        };
+
+        inverted.save_shard_parquet(&path, 0, Some(&options))?;
+
+        let row_groups = InvertedIndex::get_parquet_row_group_stats(&path)?.len();
+        assert!(row_groups <= i16::MAX as usize);
+
+        let expected: Vec<(u64, u32)> = (0..rows).map(|m| (m, 1)).collect();
+        assert!(read_shard_pairs(&path)? == expected);
         Ok(())
     }
 }

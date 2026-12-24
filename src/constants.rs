@@ -31,6 +31,11 @@ pub(crate) const PARQUET_BATCH_SIZE: usize = 100_000;
 /// Default row group size for Parquet files.
 pub(crate) const DEFAULT_ROW_GROUP_SIZE: usize = 100_000;
 
+/// Maximum row groups in one Parquet file. Row group ordinals are `i16`, and parquet 59
+/// refuses to write or read a file whose ordinals overflow. parquet 60 lifts the limit,
+/// but its larger files would be unreadable to rype builds on parquet 59.
+pub(crate) const MAX_ROW_GROUPS_PER_FILE: usize = i16::MAX as usize;
+
 // ============================================================================
 // Workspace Defaults
 // ============================================================================
@@ -115,6 +120,8 @@ pub(crate) const FOLD_REDUCE_MAX_READS: usize = 500_000;
 /// scaling unboundedly with however many row groups a pass's minimizer
 /// range touches. Large enough relative to typical thread counts (tens to
 /// low hundreds) that rayon still load-balances well within a chunk.
+/// The bound scales with the row group size, which `--row-group-size` or
+/// `ParquetWriteOptions::fit_single_file` can set above the default.
 pub(crate) const PARALLEL_RG_COLLECT_CHUNK_SIZE: usize = 4096;
 
 // ============================================================================

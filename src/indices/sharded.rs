@@ -39,8 +39,8 @@ pub struct ShardInfo {
 /// # Shard Partitioning
 ///
 /// **Key consequence**: Since different buckets can share the same minimizers, the same
-/// minimizer value can appear in multiple inverted shards. This is why `has_overlapping_shards`
-/// is always `true` for bucket-partitioned shards.
+/// minimizer value can appear in multiple inverted shards, whatever `has_overlapping_shards`
+/// says.
 ///
 /// - `min_start`/`min_end` are advisory only (not sorted or contiguous across shards)
 /// - `total_minimizers` is the SUM across shards (includes duplicates, NOT unique count)
@@ -55,8 +55,8 @@ pub struct ShardManifest {
     pub total_minimizers: usize,
     /// Total bucket ID entries across all shards (includes duplicates across shards).
     pub total_bucket_ids: usize,
-    /// Always `true` for bucket-partitioned shards (the only type currently supported).
-    /// When true, shards have overlapping minimizer ranges and classification must check all shards.
+    /// When true, shard minimizer ranges can overlap and a (minimizer, bucket_id) pair may
+    /// be in more than one shard. When false, each pair is in exactly one shard.
     pub has_overlapping_shards: bool,
     pub shards: Vec<ShardInfo>,
     /// Bucket names. Maps bucket_id to human-readable name.
