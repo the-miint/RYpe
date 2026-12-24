@@ -233,7 +233,7 @@ fn classify_shard_loop<A: HitAccumulator>(
     let query_minimizers = query_idx.unique_minimizers();
 
     // When shards have overlapping minimizer ranges, the same (minimizer, bucket_id)
-    // pair can appear in multiple shards (unconsolidated single-bucket indices). Track seen
+    // pair can appear in multiple shards (such as unconsolidated single-bucket indices). Track seen
     // pairs across shards to avoid double-counting hits in the accumulator.
     let needs_dedup = manifest.has_overlapping_shards && manifest.shards.len() > 1;
 
