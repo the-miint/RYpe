@@ -22,7 +22,7 @@ use super::manifest::{
     create_index_directory, BucketData, InvertedManifest, InvertedShardInfo, ParquetManifest,
     ParquetShardFormat,
 };
-use super::options::ParquetWriteOptions;
+use super::options::{write_batch_bounded, ParquetWriteOptions};
 use super::{files, FORMAT_MAGIC, FORMAT_VERSION};
 
 /// K-way merge heap entry: (Reverse((minimizer, bucket_id)), bucket_index, position)
@@ -1201,6 +1201,7 @@ fn write_shard_from_pairs(
 struct ShardWriter {
     writer: ArrowWriter<File>,
     schema: Arc<Schema>,
+    row_group_size: usize,
 }
 
 impl ShardWriter {
@@ -1217,7 +1218,11 @@ impl ShardWriter {
             File::create(path).map_err(|e| RypeError::io(path.to_path_buf(), "create shard", e))?;
         let writer = ArrowWriter::try_new(file, schema.clone(), Some(props))?;
 
-        Ok(Self { writer, schema })
+        Ok(Self {
+            writer,
+            schema,
+            row_group_size: options.row_group_size,
+        })
     }
 
     /// Return actual bytes written to the file so far.
@@ -1233,8 +1238,7 @@ impl ShardWriter {
 
         let batch =
             RecordBatch::try_new(self.schema.clone(), vec![minimizer_array, bucket_id_array])?;
-        self.writer.write(&batch)?;
-        Ok(())
+        write_batch_bounded(&mut self.writer, &batch, self.row_group_size)
     }
 
     fn finish(self) -> Result<()> {
@@ -3090,21 +3094,17 @@ mod tests {
 
     // ========== Row group limit tests ==========
     //
-    // A file can hold at most i16::MAX row groups. Small row groups reach that limit in
-    // 3.3 million rows instead of the 3.3 billion it takes at the default size. They
-    // cannot be much smaller: ArrowWriter::write recurses once per row group in a batch,
-    // and PARQUET_BATCH_SIZE one-row groups overflow a test thread's stack.
+    // A file can hold at most i16::MAX row groups. One-row groups reach that limit in
+    // 32,767 rows instead of the 3.3 billion it takes at the default size.
 
-    const ROW_GROUP_LIMIT: usize = i16::MAX as usize;
-    const SMALL_ROW_GROUP: usize = 101;
-    const MAX_ROWS: usize = ROW_GROUP_LIMIT * SMALL_ROW_GROUP;
+    const MAX_ROWS: usize = i16::MAX as usize;
 
-    /// Byte budget for two full files of entries, so it never ends a shard.
-    const AMPLE_SHARD_BYTES: usize = 2 * MAX_ROWS * ShardAccumulator::BYTES_PER_ENTRY;
+    /// Byte budget for three full files of entries, so it never ends a shard.
+    const AMPLE_SHARD_BYTES: usize = 3 * MAX_ROWS * ShardAccumulator::BYTES_PER_ENTRY;
 
     fn small_row_groups() -> ParquetWriteOptions {
         ParquetWriteOptions {
-            row_group_size: SMALL_ROW_GROUP,
+            row_group_size: 1,
             ..Default::default()
         }
     }
@@ -3145,7 +3145,7 @@ mod tests {
                 .unwrap()
                 .len();
             assert!(
-                row_groups <= ROW_GROUP_LIMIT,
+                row_groups <= MAX_ROWS,
                 "shard {} has {} row groups",
                 shard.shard_id,
                 row_groups
@@ -3164,6 +3164,19 @@ mod tests {
             all_pairs.len(),
             expected.len()
         );
+    }
+
+    #[test]
+    fn test_write_shard_with_one_row_groups() {
+        // ArrowWriter::write recurses once per row group in a batch, so a batch of tiny
+        // row groups written in one call overflows the stack.
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("shard.0.parquet");
+        let pairs: Vec<(u64, u32)> = (0..MAX_ROWS as u64).map(|m| (m, 1)).collect();
+
+        write_shard_from_pairs(&path, &pairs, &small_row_groups()).unwrap();
+
+        assert!(read_shard_pairs(&path).unwrap() == pairs);
     }
 
     #[test]
@@ -3202,8 +3215,8 @@ mod tests {
         let entries: Vec<(u64, u32)> = (0..MAX_ROWS as u64 + 1_000).map(|m| (m, 1)).collect();
 
         let mut accumulator = small_row_group_accumulator(&output_dir);
-        for chunk in entries.chunks(SMALL_ROW_GROUP) {
-            accumulator.add_entries(chunk);
+        for entry in &entries {
+            accumulator.add_entries(std::slice::from_ref(entry));
             while accumulator.should_flush() {
                 accumulator.flush_shard().unwrap();
             }

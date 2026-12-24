@@ -31,6 +31,7 @@ impl InvertedIndex {
         shard_id: u32,
         options: Option<&super::super::parquet::ParquetWriteOptions>,
     ) -> Result<ShardInfo> {
+        use crate::indices::parquet::write_batch_bounded;
         use arrow::array::{ArrayRef, UInt32Builder, UInt64Builder};
         use arrow::datatypes::{DataType, Field, Schema};
         use arrow::record_batch::RecordBatch;
@@ -96,7 +97,7 @@ impl InvertedIndex {
                         schema.clone(),
                         vec![minimizer_array, bucket_id_array],
                     )?;
-                    writer.write(&batch)?;
+                    write_batch_bounded(&mut writer, &batch, opts.row_group_size)?;
 
                     // Reset builders for next batch
                     minimizer_builder = UInt64Builder::with_capacity(PARQUET_BATCH_SIZE);
@@ -113,7 +114,7 @@ impl InvertedIndex {
 
             let batch =
                 RecordBatch::try_new(schema.clone(), vec![minimizer_array, bucket_id_array])?;
-            writer.write(&batch)?;
+            write_batch_bounded(&mut writer, &batch, opts.row_group_size)?;
         }
 
         writer.close()?;
@@ -608,13 +609,11 @@ mod tests {
 
         let tmp = TempDir::new()?;
         let path = tmp.path().join("shard.0.parquet");
-        // The row group limit tests in parquet/streaming.rs explain this size.
-        let row_group_size = 101;
-        let rows = (row_group_size * i16::MAX as usize) as u64 + 1_000;
+        let rows = i16::MAX as u64 + 1_000;
         let inverted =
             build_test_inverted_index(64, 50, 0xABCD, vec![(1, "A", (0..rows).collect())]);
         let options = ParquetWriteOptions {
-            row_group_size,
+            row_group_size: 1,
             ..Default::default()
         };
 

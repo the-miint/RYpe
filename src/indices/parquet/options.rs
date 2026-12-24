@@ -212,6 +212,27 @@ impl ParquetWriteOptions {
     }
 }
 
+/// Write `batch`, handing `ArrowWriter::write` a bounded number of row groups at a time.
+///
+/// `ArrowWriter::write` recurses once per row group in a batch, so a large batch of tiny
+/// row groups in one call overflows the stack. At the default sizes this is one call.
+pub(crate) fn write_batch_bounded(
+    writer: &mut parquet::arrow::ArrowWriter<std::fs::File>,
+    batch: &arrow::record_batch::RecordBatch,
+    row_group_size: usize,
+) -> Result<()> {
+    const MAX_ROW_GROUPS_PER_WRITE: usize = 256;
+
+    let max_rows = row_group_size.saturating_mul(MAX_ROW_GROUPS_PER_WRITE);
+    let mut offset = 0;
+    while offset < batch.num_rows() {
+        let len = max_rows.min(batch.num_rows() - offset);
+        writer.write(&batch.slice(offset, len))?;
+        offset += len;
+    }
+    Ok(())
+}
+
 /// Configuration options for reading Parquet inverted index files.
 ///
 /// Use `Default::default()` to get backward-compatible behavior (no bloom filter usage).
