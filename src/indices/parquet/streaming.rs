@@ -1391,8 +1391,8 @@ fn rename_final_shards(
     Ok(())
 }
 
-/// Streaming consolidation of intermediate shards into final deduplicated,
-/// non-overlapping shards via a k-way merge.
+/// Streaming consolidation of intermediate shards into final deduplicated
+/// shards via a k-way merge. No (minimizer, bucket_id) pair is in two shards.
 ///
 /// Unlike [`consolidate_shards`] (the legacy implementation), this function
 /// streams `(minimizer, bucket_id)` pairs through a `BinaryHeap` and pushes
@@ -1571,7 +1571,7 @@ pub fn consolidate_shards_streaming(
     Ok((offset_shard_infos, total_unique))
 }
 
-/// Consolidate intermediate shards into final deduplicated, non-overlapping shards.
+/// Consolidate intermediate shards into final deduplicated shards.
 ///
 /// Thin wrapper around [`consolidate_shards_streaming`]. Peak memory is
 /// `O(num_intermediate_shards × PARQUET_BATCH_SIZE × 12 B + max_shard_bytes)`,
@@ -3104,17 +3104,21 @@ mod tests {
 
     // ========== Row group limit tests ==========
     //
-    // A file can hold at most i16::MAX row groups. One-row groups reach that limit in
-    // 32,767 rows instead of the 3.3 billion it takes at the default size.
+    // A file can hold at most i16::MAX row groups. Five-row groups reach that limit in
+    // 163,835 rows instead of the 3.3 billion it takes at the default size. That is more
+    // than PARQUET_BATCH_SIZE, so a streaming writer has written one batch and has
+    // another pending when it reaches the limit.
 
-    const MAX_ROWS: usize = i16::MAX as usize;
+    const ROW_GROUP_LIMIT: usize = i16::MAX as usize;
+    const SMALL_ROW_GROUP: usize = 5;
+    const MAX_ROWS: usize = ROW_GROUP_LIMIT * SMALL_ROW_GROUP;
 
     /// Byte budget for three full files of entries, so it never ends a shard.
     const AMPLE_SHARD_BYTES: usize = 3 * MAX_ROWS * ShardAccumulator::BYTES_PER_ENTRY;
 
     fn small_row_groups() -> ParquetWriteOptions {
         ParquetWriteOptions {
-            row_group_size: 1,
+            row_group_size: SMALL_ROW_GROUP,
             ..Default::default()
         }
     }
@@ -3155,7 +3159,7 @@ mod tests {
                 .unwrap()
                 .len();
             assert!(
-                row_groups <= MAX_ROWS,
+                row_groups <= ROW_GROUP_LIMIT,
                 "shard {} has {} row groups",
                 shard.shard_id,
                 row_groups
@@ -3182,9 +3186,13 @@ mod tests {
         // row groups written in one call overflows the stack.
         let tmp = TempDir::new().unwrap();
         let path = tmp.path().join("shard.0.parquet");
-        let pairs: Vec<(u64, u32)> = (0..MAX_ROWS as u64).map(|m| (m, 1)).collect();
+        let pairs: Vec<(u64, u32)> = (0..ROW_GROUP_LIMIT as u64).map(|m| (m, 1)).collect();
+        let options = ParquetWriteOptions {
+            row_group_size: 1,
+            ..Default::default()
+        };
 
-        write_shard_from_pairs(&path, &pairs, &small_row_groups()).unwrap();
+        write_shard_from_pairs(&path, &pairs, &options).unwrap();
 
         assert!(read_shard_pairs(&path).unwrap() == pairs);
     }

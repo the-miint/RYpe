@@ -288,7 +288,8 @@ fn classify_shard_loop<A: HitAccumulator>(
             LoadedShard::Csr(ref idx) => {
                 // No dedup on the CSR path, used above COO_MERGE_JOIN_MAX_BUCKETS buckets.
                 // Multi-bucket shards can overlap in minimizer range, but index builds
-                // write each (minimizer, bucket_id) pair to only one of them.
+                // write each (minimizer, bucket_id) pair to only one of them. Merging an
+                // unconsolidated index that already repeats a pair can carry it over.
                 merge_join_csr(query_idx, idx, &mut accumulator, &query_minimizers);
             }
         }
